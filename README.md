@@ -336,4 +336,3 @@ MIT — Use freely for educational purposes.
 =======
 # ExamFlow
 A full-stack Online Examination System built using React, Node.js/Express, and MySQL with JWT authentication. Supports secure exam conduction, auto MCQ evaluation, subjective answer grading, tab-switch detection, and result management.
->>>>>>> 1a0cfb035dffe07c549406c6afc6d7e28e8e91e1
