@@ -1,7 +1,6 @@
 # ExamFlow
 A full-stack Online Examination System built using React, Node.js/Express, and MySQL with JWT authentication. Supports secure exam conduction, auto MCQ evaluation, subjective answer grading, tab-switch detection, and result management.
 
-<<<<<<< HEAD
 # 🎓 ExamFlow — Online Examination System
 
 A production-ready, full-stack Online Examination System built with **React**, **Node.js/Express**, and **MySQL** featuring JWT authentication, role-based access control, anti-cheat mechanisms, and real-time analytics.
