@@ -13,7 +13,8 @@ API.interceptors.request.use((config) => {
 API.interceptors.response.use(
   (res) => res,
   (err) => {
-    if (err.response?.status === 401) {
+    const isLoginCall = (err.config?.url || '').includes('/login');
+    if (err.response?.status === 401 && !isLoginCall && localStorage.getItem('ef_token')) {
       localStorage.removeItem('ef_token');
       localStorage.removeItem('ef_user');
       window.location.href = '/login';

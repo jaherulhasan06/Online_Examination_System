@@ -35,7 +35,7 @@ export default function EnterExam() {
     setStarting(true);
     try {
       const { data } = await API.post('/student/exam/start', { exam_id: exam.exam.id });
-      navigate('/student/exam', { state: { attemptId: data.attempt_id, questions: data.questions, duration: data.duration_mins, examTitle: exam.exam.title, examDescription: exam.exam.description, totalMarks: exam.exam.total_marks, passingMarks: exam.exam.passing_marks } });
+      navigate('/student/exam', { state: { attemptId: data.attempt_id, questions: data.questions, duration: data.duration_mins, remainingSecs: data.remaining_secs, savedAnswers: data.saved_answers || {}, examTitle: exam.exam.title, examDescription: exam.exam.description, totalMarks: exam.exam.total_marks, passingMarks: exam.exam.passing_marks } });
     } catch (err) {
       toast.error(err.response?.data?.error || 'Cannot start exam');
     } finally { setStarting(false); }

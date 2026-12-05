@@ -14,17 +14,32 @@ export default function ExamInterface() {
   const { state } = useLocation();
   const navigate  = useNavigate();
 
-  const { attemptId, questions = [], duration = 60, examTitle = 'Exam', examDescription = '', totalMarks = 0, passingMarks = 0 } = state || {};
+  const { attemptId, questions = [], duration = 60, remainingSecs, savedAnswers = {}, examTitle = 'Exam', examDescription = '', totalMarks = 0, passingMarks = 0 } = state || {};
+
+  // Time left comes from the server (so resuming/refreshing never gives a fresh timer)
+  const startSecs = typeof remainingSecs === 'number' ? remainingSecs : duration * 60;
 
   const [current,   setCurrent]   = useState(0);
   const [showInfo,  setShowInfo]  = useState(!!examDescription); // show description on load
-  const [answers,   setAnswers]   = useState({});
-  const [timeLeft,  setTimeLeft]  = useState(duration * 60);
+  const [answers,   setAnswers]   = useState(() => {
+    // restore answers already saved on the server when resuming
+    const init = {};
+    Object.entries(savedAnswers).forEach(([qid, a]) => {
+      if (a.selected_option) init[qid] = { type: 'mcq', value: a.selected_option };
+      else if (a.text_answer) init[qid] = { type: 'text', value: a.text_answer };
+    });
+    return init;
+  });
+  const [timeLeft,  setTimeLeft]  = useState(startSecs);
   const [submitted, setSubmitted] = useState(false);
   const [saving,    setSaving]    = useState(false);
   const [tabCount,  setTabCount]  = useState(0);
-  const timerRef = useRef(null);
-  const savedRef = useRef({});
+  const timerRef   = useRef(null);
+  const savedRef   = useRef({});
+  const answersRef = useRef(answers);
+  const submitRef  = useRef(false);
+  const endAtRef   = useRef(Date.now() + startSecs * 1000);
+  answersRef.current = answers;
 
   // ── Redirect if no state ───────────────────────────────
   useEffect(() => {
@@ -87,11 +102,15 @@ export default function ExamInterface() {
   useEffect(() => {
     if (submitted) return;
     // Lock window dimensions at start
-    const lockedW = window.outerWidth;
-    const lockedH = window.outerHeight;
+    let lockedW = window.outerWidth;
+    let lockedH = window.outerHeight;
+
+    // Entering/leaving fullscreen legitimately changes the window size — re-lock instead of flagging
+    const relock = () => { lockedW = window.outerWidth; lockedH = window.outerHeight; };
+    document.addEventListener('fullscreenchange', relock);
 
     const handleResize = () => {
-      if (submitted) return;
+      if (submitted || document.fullscreenElement) return;
       const dW = Math.abs(window.outerWidth  - lockedW);
       const dH = Math.abs(window.outerHeight - lockedH);
       // Allow small tolerance (±30px) for OS chrome/taskbar auto-hide
@@ -105,7 +124,10 @@ export default function ExamInterface() {
     };
 
     window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      document.removeEventListener('fullscreenchange', relock);
+    };
   }, [attemptId, submitted]);
 
   // ── Anti-cheat: lock into fullscreen prompt ────────────
@@ -133,18 +155,16 @@ export default function ExamInterface() {
     };
   }, [attemptId, submitted]);
 
-  // ── Countdown timer ───────────────────────────────────
+  // ── Countdown timer (deadline based — immune to throttled background tabs) ──
   useEffect(() => {
     if (submitted) return;
     timerRef.current = setInterval(() => {
-      setTimeLeft(t => {
-        if (t <= 1) {
-          clearInterval(timerRef.current);
-          handleSubmit(true);
-          return 0;
-        }
-        return t - 1;
-      });
+      const left = Math.max(0, Math.ceil((endAtRef.current - Date.now()) / 1000));
+      setTimeLeft(left);
+      if (left <= 0) {
+        clearInterval(timerRef.current);
+        handleSubmit(true);
+      }
     }, 1000);
     return () => clearInterval(timerRef.current);
   }, [submitted]); // eslint-disable-line
@@ -158,14 +178,16 @@ export default function ExamInterface() {
   }, []);
 
   const saveAnswer = useCallback(async (questionId, selected_option, text_answer) => {
-    const key = `${questionId}-${selected_option || ''}-${text_answer || ''}`;
-    if (savedRef.current[questionId] === key) return; // debounce identical saves
-    savedRef.current[questionId] = key;
+    const key = `${selected_option || ''}|${text_answer || ''}`;
+    if (savedRef.current[questionId] === key) return true; // identical to what the server already has
     setSaving(true);
     try {
       await API.post('/student/exam/save-answer', { attempt_id: attemptId, question_id: questionId, selected_option, text_answer });
-    } catch { /* silent fail – saved locally */ }
-    finally { setSaving(false); }
+      savedRef.current[questionId] = key; // only remember it once the server confirmed
+      return true;
+    } catch {
+      return false; // not remembered → will be retried on next change / on submit
+    } finally { setSaving(false); }
   }, [attemptId]);
 
   const selectOption = (qId, option) => {
@@ -178,25 +200,43 @@ export default function ExamInterface() {
   };
 
   const blurText = (qId) => {
-    const val = answers[qId]?.value || '';
+    const val = answersRef.current[qId]?.value || '';
     saveAnswer(qId, null, val);
   };
 
+  // Make sure every answer (esp. text typed but not yet blurred) reaches the server before submitting
+  const flushAnswers = async () => {
+    const entries = Object.entries(answersRef.current);
+    await Promise.all(entries.map(([qid, a]) =>
+      a.type === 'text' ? saveAnswer(Number(qid), null, a.value || '') : saveAnswer(Number(qid), a.value, null)
+    ));
+  };
+
   const handleSubmit = async (auto = false) => {
-    if (submitted) return;
+    if (submitRef.current) return;
+    submitRef.current = true;
     clearInterval(timerRef.current);
     setSubmitted(true);
+    await flushAnswers();
     try {
       await API.post('/student/exam/submit', { attempt_id: attemptId, auto });
       toast.success(auto ? 'Time up! Exam auto-submitted.' : 'Exam submitted successfully!');
       navigate('/student/results', { replace: true });
     } catch (err) {
-      toast.error(err.response?.data?.error || 'Submission failed');
+      const msg = err.response?.data?.error || 'Submission failed';
+      if (err.response?.status === 400 && /already submitted/i.test(msg)) {
+        navigate('/student/results', { replace: true });
+        return;
+      }
+      toast.error(msg + (auto ? '' : ' — please try again'));
+      // let the student retry instead of being stuck on a frozen screen
+      submitRef.current = false;
+      setSubmitted(false);
     }
   };
 
   const confirmSubmit = () => {
-    const answered = Object.keys(answers).length;
+    const answered = Object.keys(answers).filter(k => (answers[k].value ?? '') !== '').length;
     const total    = questions.length;
     if (answered < total) {
       if (!window.confirm(`You have answered ${answered}/${total} questions. Submit anyway?`)) return;
@@ -252,7 +292,7 @@ export default function ExamInterface() {
   );
 
   const q         = questions[current];
-  const answered  = Object.keys(answers);
+  const answered  = Object.keys(answers).filter(k => (answers[k].value ?? '') !== '');
   const isWarning = timeLeft <= 300; // last 5 mins
 
   const isMCQ = q?.type === 'mcq' || q?.type === 'true_false';
@@ -383,7 +423,7 @@ export default function ExamInterface() {
             <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 12 }}>Questions</div>
             <div className="question-grid">
               {questions.map((qq, i) => {
-                const isAnswered = answers[qq.id] !== undefined;
+                const isAnswered = (answers[qq.id]?.value ?? '') !== '';
                 const isCurrent  = i === current;
                 return (
                   <button key={qq.id}

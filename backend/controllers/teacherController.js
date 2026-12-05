@@ -1,5 +1,15 @@
+const bcrypt = require('bcryptjs');
 const db   = require('../config/db');
 const { v4: uuidv4 } = require('uuid');
+
+// Total marks = sum of question marks (per-exam override wins over bank value)
+const recalcExamTotal = async (examId) => {
+  await db.query(
+    `UPDATE exams SET total_marks = (
+       SELECT COALESCE(SUM(COALESCE(eq.marks, q.marks)), 0)
+       FROM exam_questions eq JOIN questions q ON q.id = eq.question_id
+       WHERE eq.exam_id = ?) WHERE id = ?`, [examId, examId]);
+};
 
 // ── DASHBOARD ─────────────────────────────────────────────
 exports.getDashboard = async (req, res) => {
@@ -131,6 +141,10 @@ exports.createQuestion = async (req, res) => {
           correct_ans, marks, difficulty, tags } = req.body;
   if (!text) return res.status(400).json({ error: 'Question text required' });
   try {
+    if (subject_id) {
+      const [[sub]] = await db.query('SELECT id FROM subjects WHERE id=? AND teacher_id=?', [subject_id, req.user.id]);
+      if (!sub) return res.status(403).json({ error: 'Subject not found or not yours' });
+    }
     const [r] = await db.query(
       `INSERT INTO questions (teacher_id,subject_id,type,text,option_a,option_b,option_c,option_d,
        correct_ans,marks,difficulty,tags) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -150,13 +164,19 @@ exports.updateQuestion = async (req, res) => {
        correct_ans=?,marks=?,difficulty=?,tags=? WHERE id=? AND teacher_id=?`,
       [type, text, option_a, option_b, option_c, option_d, correct_ans, marks, difficulty, tags, req.params.id, req.user.id]
     );
+    const [ex] = await db.query('SELECT exam_id FROM exam_questions WHERE question_id=?', [req.params.id]);
+    for (const { exam_id } of ex) await recalcExamTotal(exam_id);
     res.json({ message: 'Question updated' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 };
 
 exports.deleteQuestion = async (req, res) => {
   try {
+    const [ex] = await db.query(
+      `SELECT eq.exam_id FROM exam_questions eq JOIN questions q ON q.id=eq.question_id
+       WHERE q.id=? AND q.teacher_id=?`, [req.params.id, req.user.id]);
     await db.query('DELETE FROM questions WHERE id=? AND teacher_id=?', [req.params.id, req.user.id]);
+    for (const { exam_id } of ex) await recalcExamTotal(exam_id);
     res.json({ message: 'Question deleted' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 };
@@ -172,21 +192,29 @@ exports.importQuestionsCSV = async (req, res) => {
   s.push(null);
   s.pipe(csv())
     .on('data', row => rows.push(row))
+    .on('error', () => res.status(400).json({ error: 'Could not read CSV file' }))
     .on('end', async () => {
       try {
-        let inserted = 0;
+        const [mySubjects] = await db.query('SELECT id FROM subjects WHERE teacher_id=?', [req.user.id]);
+        const mine = new Set(mySubjects.map(r => String(r.id)));
+        const validTypes = ['mcq', 'short', 'long', 'true_false'];
+        const validDiff  = ['easy', 'medium', 'hard'];
+        let inserted = 0, skipped = 0;
         for (const row of rows) {
-          if (!row.text) continue;
+          if (!row.text) { skipped++; continue; }
+          const type = validTypes.includes(row.type) ? row.type : 'mcq';
+          const diff = validDiff.includes(row.difficulty) ? row.difficulty : 'medium';
+          const subj = row.subject_id && mine.has(String(row.subject_id)) ? row.subject_id : null;
           await db.query(
             `INSERT INTO questions (teacher_id,subject_id,type,text,option_a,option_b,option_c,option_d,correct_ans,marks,difficulty,tags)
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-            [req.user.id, row.subject_id || null, row.type || 'mcq', row.text,
+            [req.user.id, subj, type, row.text,
              row.option_a || null, row.option_b || null, row.option_c || null, row.option_d || null,
-             row.correct_ans || null, row.marks || 1, row.difficulty || 'medium', row.tags || null]
+             row.correct_ans || null, parseFloat(row.marks) || 1, diff, row.tags || null]
           );
           inserted++;
         }
-        res.json({ message: `${inserted} questions imported` });
+        res.json({ message: `${inserted} questions imported${skipped ? `, ${skipped} skipped` : ''}` });
       } catch (err) { res.status(500).json({ error: err.message }); }
     });
 };
@@ -212,7 +240,7 @@ exports.getExams = async (req, res) => {
 };
 
 exports.createExam = async (req, res) => {
-  const { subject_id, class_id, title, description, duration_mins, total_marks,
+  const { subject_id, class_id, title, description, duration_mins,
           passing_marks, scheduled_at, shuffle_q, shuffle_opts, allow_review } = req.body;
   if (!subject_id || !class_id || !title)
     return res.status(400).json({ error: 'subject_id, class_id, title required' });
@@ -222,13 +250,17 @@ exports.createExam = async (req, res) => {
       'SELECT id FROM subjects WHERE id=? AND teacher_id=?', [subject_id, req.user.id]
     );
     if (!sub) return res.status(403).json({ error: 'Subject not found or not yours' });
+    const [[cls]] = await db.query(
+      'SELECT id FROM classes WHERE id=? AND teacher_id=?', [class_id, req.user.id]
+    );
+    if (!cls) return res.status(403).json({ error: 'Class not found or not yours' });
     const code = uuidv4().replace(/-/g, '').substring(0, 8).toUpperCase();
     const [r] = await db.query(
       `INSERT INTO exams (teacher_id,subject_id,class_id,title,description,code,duration_mins,
        total_marks,passing_marks,scheduled_at,shuffle_q,shuffle_opts,allow_review)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [req.user.id, subject_id, class_id, title, description || null, code,
-       duration_mins || 60, total_marks || 100, passing_marks || 40,
+       duration_mins || 60, 0, passing_marks || 40,
        scheduled_at || null, shuffle_q ?? 1, shuffle_opts ?? 1, allow_review ?? 0]
     );
     res.status(201).json({ id: r.insertId, code, message: 'Exam created' });
@@ -236,7 +268,7 @@ exports.createExam = async (req, res) => {
 };
 
 exports.updateExam = async (req, res) => {
-  const allowed = ['title','description','duration_mins','total_marks','passing_marks',
+  const allowed = ['title','description','duration_mins','passing_marks',
                    'scheduled_at','shuffle_q','shuffle_opts','allow_review'];
   const fields  = [];
   const values  = [];
@@ -260,11 +292,21 @@ exports.addExamQuestions = async (req, res) => {
   try {
     const [[exam]] = await db.query('SELECT id FROM exams WHERE id=? AND teacher_id=?', [exam_id, req.user.id]);
     if (!exam) return res.status(403).json({ error: 'Exam not found or not yours' });
-    const values = question_ids.map((qid, i) => [exam_id, qid, i + 1]);
-    await db.query(
+    // Only questions that belong to this teacher may be added
+    const [owned] = await db.query(
+      'SELECT id FROM questions WHERE teacher_id=? AND id IN (?)', [req.user.id, question_ids]
+    );
+    const ownedIds = owned.map(r => r.id);
+    if (!ownedIds.length) return res.status(400).json({ error: 'No valid questions selected' });
+    const [[{ max_order }]] = await db.query(
+      'SELECT COALESCE(MAX(order_no),0) AS max_order FROM exam_questions WHERE exam_id=?', [exam_id]
+    );
+    const values = ownedIds.map((qid, i) => [exam_id, qid, max_order + i + 1]);
+    const [ins] = await db.query(
       'INSERT IGNORE INTO exam_questions (exam_id, question_id, order_no) VALUES ?', [values]
     );
-    res.json({ message: `${values.length} questions added` });
+    await recalcExamTotal(exam_id);
+    res.json({ message: `${ins.affectedRows} questions added` });
   } catch (err) { res.status(500).json({ error: err.message }); }
 };
 
@@ -274,6 +316,7 @@ exports.removeExamQuestion = async (req, res) => {
     const [[exam]] = await db.query('SELECT id FROM exams WHERE id=? AND teacher_id=?', [exam_id, req.user.id]);
     if (!exam) return res.status(403).json({ error: 'Unauthorized' });
     await db.query('DELETE FROM exam_questions WHERE exam_id=? AND question_id=?', [exam_id, question_id]);
+    await recalcExamTotal(exam_id);
     res.json({ message: 'Question removed from exam' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 };
@@ -286,8 +329,12 @@ exports.updateExamStatus = async (req, res) => {
   try {
     const [[exam]] = await db.query('SELECT * FROM exams WHERE id=? AND teacher_id=?', [req.params.id, req.user.id]);
     if (!exam) return res.status(403).json({ error: 'Exam not found or not yours' });
+    if (status === 'live') {
+      const [[{ qc }]] = await db.query('SELECT COUNT(*) AS qc FROM exam_questions WHERE exam_id=?', [exam.id]);
+      if (!qc) return res.status(400).json({ error: 'Add at least one question before making the exam live' });
+    }
     const extra = {};
-    if (status === 'live')  extra.started_at = new Date();
+    if (status === 'live' && !exam.started_at) extra.started_at = new Date();
     if (status === 'evaluation') extra.ended_at = new Date();
     await db.query(
       `UPDATE exams SET status=? ${Object.keys(extra).map(k => `, ${k}=?`).join('')} WHERE id=?`,
@@ -322,10 +369,13 @@ exports.getAttemptAnswers = async (req, res) => {
     if (!attempt || attempt.teacher_id !== req.user.id)
       return res.status(403).json({ error: 'Unauthorized' });
     const [answers] = await db.query(
-      `SELECT ans.*, q.text, q.type, q.option_a, q.option_b, q.option_c, q.option_d, q.correct_ans, q.marks
-       FROM answers ans JOIN questions q ON ans.question_id=q.id
-       WHERE ans.attempt_id=?`,
-      [attempt_id]
+      `SELECT ans.*, q.text, q.type, q.option_a, q.option_b, q.option_c, q.option_d, q.correct_ans,
+              COALESCE(eq.marks, q.marks) AS marks
+       FROM answers ans
+       JOIN questions q ON ans.question_id=q.id
+       LEFT JOIN exam_questions eq ON eq.exam_id=? AND eq.question_id=q.id
+       WHERE ans.attempt_id=? ORDER BY ans.id`,
+      [attempt.exam_id, attempt_id]
     );
     res.json({ attempt, answers });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -335,9 +385,26 @@ exports.gradeAnswer = async (req, res) => {
   const { answer_id } = req.params;
   const { marks_awarded, teacher_comment } = req.body;
   try {
+    const [[row]] = await db.query(
+      `SELECT ans.id, ans.attempt_id, e.teacher_id, COALESCE(eq.marks, q.marks) AS max_marks
+       FROM answers ans
+       JOIN attempts a ON ans.attempt_id=a.id
+       JOIN exams e    ON a.exam_id=e.id
+       JOIN questions q ON ans.question_id=q.id
+       LEFT JOIN exam_questions eq ON eq.exam_id=e.id AND eq.question_id=q.id
+       WHERE ans.id=?`, [answer_id]
+    );
+    if (!row || row.teacher_id !== req.user.id)
+      return res.status(403).json({ error: 'Unauthorized' });
+    const marks = parseFloat(marks_awarded);
+    if (Number.isNaN(marks) || marks < 0 || marks > parseFloat(row.max_marks))
+      return res.status(400).json({ error: `Marks must be between 0 and ${row.max_marks}` });
     await db.query(
       'UPDATE answers SET marks_awarded=?, teacher_comment=? WHERE id=?',
-      [marks_awarded, teacher_comment || null, answer_id]
+      [marks, teacher_comment || null, answer_id]
+    );
+    await db.query(
+      `UPDATE attempts SET status='evaluated' WHERE id=? AND status='submitted'`, [row.attempt_id]
     );
     res.json({ message: 'Answer graded' });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -365,11 +432,17 @@ exports.publishResults = async (req, res) => {
     attempts.sort((a, b) => b.total - a.total);
     const [[{ total_marks }]] = await db.query('SELECT total_marks FROM exams WHERE id=?', [exam_id]);
 
+    // Competition ranking: equal marks share a rank (1,2,2,4)
+    let rank = 0, prevTotal = null;
     for (let i = 0; i < attempts.length; i++) {
-      const pct = total_marks > 0 ? (attempts[i].total / total_marks) * 100 : 0;
+      const total = parseFloat(attempts[i].total);
+      if (prevTotal === null || total !== prevTotal) rank = i + 1;
+      prevTotal = total;
+      const pct = parseFloat(total_marks) > 0 ? (total / parseFloat(total_marks)) * 100 : 0;
       await db.query(
-        'UPDATE attempts SET obtained_marks=?, percentage=?, student_rank=?, status="published", total_marks=? WHERE id=?',
-        [attempts[i].total, pct.toFixed(2), i + 1, total_marks, attempts[i].id]
+        `UPDATE attempts SET obtained_marks=?, percentage=?, student_rank=?, status="published",
+                total_marks=?, submitted_at=COALESCE(submitted_at, NOW()) WHERE id=?`,
+        [total, Math.min(pct, 999.99).toFixed(2), rank, total_marks, attempts[i].id]
       );
     }
     await db.query('UPDATE exams SET status="published" WHERE id=?', [exam_id]);
@@ -496,6 +569,7 @@ exports.updateStudent = async (req, res) => {
   const { name, email, roll_number, class_id, password } = req.body;
   const tid = req.user.id;
   try {
+    if (!name || !email) return res.status(400).json({ error: 'name and email required' });
     const [[stu]] = await db.query('SELECT id FROM students WHERE id=? AND created_by_teacher_id=?', [req.params.id, tid]);
     if (!stu) return res.status(403).json({ error: 'Student not found or not yours' });
     if (class_id) {
@@ -536,7 +610,9 @@ exports.importStudentsCSV = async (req, res) => {
   s.push(req.file.buffer); s.push(null);
   s.pipe(csv())
     .on('data', row => rows.push(row))
+    .on('error', () => res.status(400).json({ error: 'Could not read CSV file' }))
     .on('end', async () => {
+     try {
       let inserted = 0, skipped = 0, errors = [];
       // Pre-fetch teacher's classes for name→id mapping
       const [myClasses] = await db.query(
@@ -567,6 +643,7 @@ exports.importStudentsCSV = async (req, res) => {
         }
       }
       res.json({ message: `${inserted} students imported, ${skipped} skipped`, errors });
+     } catch (err) { res.status(500).json({ error: err.message }); }
     });
 };
 

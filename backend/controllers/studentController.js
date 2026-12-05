@@ -89,11 +89,104 @@ exports.getExamByCode = async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 };
 
+// ── OPTION SHUFFLING (deterministic per attempt) ──────────
+// Options are shuffled for display, but the server always knows the real key.
+// The same attempt + question always yields the same order, so refreshing or
+// resuming never reshuffles, and answers can be mapped back for grading.
+function mulberry32(seed) {
+  let t = seed >>> 0;
+  return function () {
+    t += 0x6D2B79F5;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Returns the ORIGINAL option keys in the order they are displayed (a, b, c, d slots).
+function optionOrder(attemptId, q, shuffleOpts) {
+  const keys = ['a', 'b', 'c', 'd'].filter(k => q[`option_${k}`]);
+  if (!shuffleOpts || q.type !== 'mcq') return keys;
+  const rand = mulberry32(Number(attemptId) * 100003 + Number(q.id));
+  const arr = [...keys];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+// helper: fetch questions in stored order, strip correct_ans, apply per-attempt option shuffle
+async function getExamQuestions(exam_id, question_order_json, exam, attempt_id) {
+  const order = typeof question_order_json === 'string'
+    ? JSON.parse(question_order_json) : question_order_json;
+  if (!order || !order.length) return [];
+
+  const [rows] = await db.query(
+    `SELECT q.id, q.type, q.text, q.option_a, q.option_b, q.option_c, q.option_d,
+            COALESCE(eq.marks, q.marks) AS marks, q.difficulty
+     FROM questions q
+     JOIN exam_questions eq ON eq.question_id=q.id AND eq.exam_id=?
+     WHERE q.id IN (?)`,
+    [exam_id, order]
+  );
+  const map = Object.fromEntries(rows.map(r => [r.id, r]));
+  let questions = order.filter(id => map[id]).map(id => map[id]);
+
+  if (exam.shuffle_opts) {
+    questions = questions.map(q => {
+      if (q.type !== 'mcq') return q;
+      const keys = optionOrder(attempt_id, q, true);
+      const out  = { ...q, option_a: null, option_b: null, option_c: null, option_d: null };
+      keys.forEach((origKey, i) => { out[`option_${'abcd'[i]}`] = q[`option_${origKey}`]; });
+      return out;
+    });
+  }
+  return questions;
+}
+
+// seconds left for an attempt, computed entirely by the DB clock
+async function remainingSeconds(attempt_id, duration_mins) {
+  const [[r]] = await db.query(
+    'SELECT TIMESTAMPDIFF(SECOND, started_at, NOW()) AS elapsed FROM attempts WHERE id=?', [attempt_id]
+  );
+  return Math.max(0, duration_mins * 60 - (r?.elapsed || 0));
+}
+
+// previously-saved answers, with selected options translated to the displayed slot letters
+async function getSavedAnswers(attempt_id, exam) {
+  const [rows] = await db.query(
+    `SELECT ans.question_id, ans.selected_option, ans.text_answer,
+            q.id, q.type, q.option_a, q.option_b, q.option_c, q.option_d
+     FROM answers ans JOIN questions q ON ans.question_id=q.id
+     WHERE ans.attempt_id=?`, [attempt_id]
+  );
+  const saved = {};
+  for (const r of rows) {
+    let sel = r.selected_option;
+    if (sel && exam.shuffle_opts && r.type === 'mcq') {
+      const idx = optionOrder(attempt_id, r, true).indexOf(sel);
+      sel = idx >= 0 ? 'abcd'[idx] : sel;
+    }
+    saved[r.question_id] = { selected_option: sel, text_answer: r.text_answer };
+  }
+  return saved;
+}
+
 // ── START EXAM ────────────────────────────────────────────
 exports.startExam = async (req, res) => {
   const { exam_id } = req.body;
   const student_id  = req.user.id;
-  const ip_address  = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+  const ip_address  = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
+                        .split(',')[0].trim().slice(0, 45);
 
   try {
     const [[exam]] = await db.query('SELECT id, class_id, teacher_id, duration_mins, shuffle_q, shuffle_opts, total_marks FROM exams WHERE id=? AND status="live"', [exam_id]);
@@ -109,75 +202,52 @@ exports.startExam = async (req, res) => {
         parseInt(student.created_by_teacher_id) !== parseInt(exam.teacher_id))
       return res.status(403).json({ error: 'This exam does not belong to your teacher' });
 
-    // Check existing attempt
+    const resume = async (existing) => {
+      if (existing.status !== 'ongoing')
+        return res.status(400).json({ error: 'You have already submitted this exam' });
+      const questions = await getExamQuestions(exam_id, existing.question_order, exam, existing.id);
+      const remaining_secs = await remainingSeconds(existing.id, exam.duration_mins);
+      const saved_answers  = await getSavedAnswers(existing.id, exam);
+      return res.json({ attempt_id: existing.id, questions, duration_mins: exam.duration_mins,
+                        remaining_secs, saved_answers, resumed: true });
+    };
+
+    // Existing attempt → resume with the REMAINING time (never a fresh timer)
     const [[existing]] = await db.query(
-      'SELECT id, question_order FROM attempts WHERE exam_id=? AND student_id=?', [exam_id, student_id]
+      'SELECT id, status, question_order FROM attempts WHERE exam_id=? AND student_id=?', [exam_id, student_id]
     );
-    if (existing) {
-      const questions = await getExamQuestions(exam_id, existing.question_order, exam);
-      return res.json({ attempt_id: existing.id, questions, duration_mins: exam.duration_mins, resumed: true });
-    }
+    if (existing) return resume(existing);
 
     // Fetch questions and shuffle if needed
     const [qRows] = await db.query(
       'SELECT question_id FROM exam_questions WHERE exam_id=? ORDER BY order_no', [exam_id]
     );
+    if (!qRows.length) return res.status(400).json({ error: 'This exam has no questions yet' });
     let qIds = qRows.map(r => r.question_id);
     if (exam.shuffle_q) qIds = shuffle(qIds);
 
-    const [r] = await db.query(
-      'INSERT INTO attempts (exam_id, student_id, question_order, ip_address) VALUES (?,?,?,?)',
-      [exam_id, student_id, JSON.stringify(qIds), ip_address]
-    );
+    let r;
+    try {
+      [r] = await db.query(
+        'INSERT INTO attempts (exam_id, student_id, question_order, ip_address) VALUES (?,?,?,?)',
+        [exam_id, student_id, JSON.stringify(qIds), ip_address]
+      );
+    } catch (e) {
+      // double-click / two tabs: the unique key stopped a duplicate attempt — resume the first one
+      if (e.code === 'ER_DUP_ENTRY') {
+        const [[dup]] = await db.query(
+          'SELECT id, status, question_order FROM attempts WHERE exam_id=? AND student_id=?', [exam_id, student_id]
+        );
+        if (dup) return resume(dup);
+      }
+      throw e;
+    }
 
-    const questions = await getExamQuestions(exam_id, JSON.stringify(qIds), exam);
-    res.json({ attempt_id: r.insertId, questions, duration_mins: exam.duration_mins, resumed: false });
+    const questions = await getExamQuestions(exam_id, JSON.stringify(qIds), exam, r.insertId);
+    res.json({ attempt_id: r.insertId, questions, duration_mins: exam.duration_mins,
+               remaining_secs: exam.duration_mins * 60, saved_answers: {}, resumed: false });
   } catch (err) { res.status(500).json({ error: err.message }); }
 };
-
-// helper: fetch questions in stored order, strip correct_ans
-async function getExamQuestions(exam_id, question_order_json, exam) {
-  const order = typeof question_order_json === 'string'
-    ? JSON.parse(question_order_json) : question_order_json;
-  if (!order || !order.length) return [];
-
-  const placeholders = order.map(() => '?').join(',');
-  const [rows] = await db.query(
-    `SELECT q.id, q.type, q.text, q.option_a, q.option_b, q.option_c, q.option_d,
-            COALESCE(eq.marks, q.marks) AS marks, q.difficulty
-     FROM questions q
-     JOIN exam_questions eq ON eq.question_id=q.id AND eq.exam_id=?
-     WHERE q.id IN (${placeholders})`,
-    [exam_id, ...order]
-  );
-  // re-sort by stored order
-  const map = Object.fromEntries(rows.map(r => [r.id, r]));
-  let questions = order.filter(id => map[id]).map(id => map[id]);
-
-  // shuffle options if enabled
-  if (exam.shuffle_opts) {
-    questions = questions.map(q => {
-      if (q.type !== 'mcq' && q.type !== 'true_false') return q;
-      const opts = [
-        { key: 'a', val: q.option_a },
-        { key: 'b', val: q.option_b },
-        { key: 'c', val: q.option_c },
-        { key: 'd', val: q.option_d },
-      ].filter(o => o.val);
-      shuffle(opts);
-      return { ...q, option_a: opts[0]?.val, option_b: opts[1]?.val, option_c: opts[2]?.val, option_d: opts[3]?.val };
-    });
-  }
-  return questions;
-}
-
-function shuffle(arr) {
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
 
 // ── SAVE ANSWER ───────────────────────────────────────────
 exports.saveAnswer = async (req, res) => {
@@ -185,18 +255,43 @@ exports.saveAnswer = async (req, res) => {
   try {
     // Validate attempt ownership
     const [[attempt]] = await db.query(
-      'SELECT id, status FROM attempts WHERE id=? AND student_id=?', [attempt_id, req.user.id]
+      `SELECT a.id, a.exam_id, a.status, e.status AS exam_status, e.duration_mins, e.shuffle_opts,
+              TIMESTAMPDIFF(SECOND, a.started_at, NOW()) AS elapsed
+       FROM attempts a JOIN exams e ON a.exam_id=e.id
+       WHERE a.id=? AND a.student_id=?`, [attempt_id, req.user.id]
     );
     if (!attempt) return res.status(403).json({ error: 'Attempt not found' });
     if (attempt.status !== 'ongoing') return res.status(400).json({ error: 'Exam already submitted' });
+    if (attempt.exam_status !== 'live') return res.status(400).json({ error: 'This exam is no longer live' });
+    // 30s grace for network latency on the final autosave
+    if (attempt.elapsed > attempt.duration_mins * 60 + 30)
+      return res.status(400).json({ error: 'Time is up' });
 
-    // Auto-grade MCQ
-    const [[q]] = await db.query('SELECT type, correct_ans, marks FROM questions WHERE id=?', [question_id]);
+    // Question must belong to this exam
+    const [[q]] = await db.query(
+      `SELECT q.id, q.type, q.correct_ans, q.option_a, q.option_b, q.option_c, q.option_d,
+              COALESCE(eq.marks, q.marks) AS marks
+       FROM questions q JOIN exam_questions eq ON eq.question_id=q.id AND eq.exam_id=?
+       WHERE q.id=?`, [attempt.exam_id, question_id]
+    );
+    if (!q) return res.status(400).json({ error: 'Question is not part of this exam' });
+
+    // Translate the displayed slot back to the real option key, then auto-grade
+    let realOption = null;
     let is_correct = null;
     let marks_awarded = null;
-    if (q && (q.type === 'mcq' || q.type === 'true_false') && selected_option) {
-      is_correct    = selected_option.toLowerCase() === (q.correct_ans || '').toLowerCase() ? 1 : 0;
-      marks_awarded = is_correct ? q.marks : 0;
+    if (q.type === 'mcq' || q.type === 'true_false') {
+      if (selected_option) {
+        const slot = String(selected_option).toLowerCase();
+        if (!['a', 'b', 'c', 'd'].includes(slot))
+          return res.status(400).json({ error: 'Invalid option' });
+        const order = optionOrder(attempt_id, q, !!attempt.shuffle_opts);
+        realOption = (attempt.shuffle_opts && q.type === 'mcq')
+          ? order['abcd'.indexOf(slot)] : slot;
+        if (!realOption) return res.status(400).json({ error: 'Invalid option' });
+        is_correct    = realOption === (q.correct_ans || '').toLowerCase() ? 1 : 0;
+        marks_awarded = is_correct ? q.marks : 0;
+      }
     }
 
     await db.query(
@@ -204,9 +299,9 @@ exports.saveAnswer = async (req, res) => {
        VALUES (?,?,?,?,?,?,?)
        ON DUPLICATE KEY UPDATE selected_option=VALUES(selected_option), text_answer=VALUES(text_answer),
        is_correct=VALUES(is_correct), marks_awarded=VALUES(marks_awarded)`,
-      [attempt_id, question_id, req.user.id, selected_option || null, text_answer || null, is_correct, marks_awarded]
+      [attempt_id, question_id, req.user.id, realOption, text_answer || null, is_correct, marks_awarded]
     );
-    res.json({ message: 'Answer saved', is_correct, marks_awarded });
+    res.json({ message: 'Answer saved' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 };
 
@@ -287,9 +382,10 @@ exports.getResultDetail = async (req, res) => {
       [answers] = await db.query(
         `SELECT ans.selected_option, ans.text_answer, ans.is_correct, ans.marks_awarded,
                 ans.teacher_comment, q.text, q.type, q.option_a, q.option_b, q.option_c,
-                q.option_d, q.correct_ans, q.marks
+                q.option_d, q.correct_ans, COALESCE(eq.marks, q.marks) AS marks
          FROM answers ans JOIN questions q ON ans.question_id=q.id
-         WHERE ans.attempt_id=?`, [attempt_id]
+         LEFT JOIN exam_questions eq ON eq.exam_id=? AND eq.question_id=q.id
+         WHERE ans.attempt_id=? ORDER BY ans.id`, [attempt.exam_id, attempt_id]
       );
     }
     res.json({ attempt, answers });
@@ -332,16 +428,21 @@ exports.getReportCard = async (req, res) => {
     );
     if (!attempt) return res.status(404).json({ error: 'Result not found or not published' });
 
-    // All answers with question details
-    const [answers] = await db.query(
-      `SELECT ans.*, q.text AS question_text, q.type, q.option_a, q.option_b, q.option_c,
-              q.option_d, q.correct_ans, q.marks AS max_marks, q.difficulty
-       FROM answers ans
-       JOIN questions q ON ans.question_id = q.id
-       WHERE ans.attempt_id = ?
-       ORDER BY ans.id`,
-      [attempt_id]
-    );
+    // All answers with question details.
+    // Correct answers / question text are only revealed if the teacher enabled review.
+    let answers = [];
+    if (attempt.allow_review) {
+      [answers] = await db.query(
+        `SELECT ans.*, q.text AS question_text, q.type, q.option_a, q.option_b, q.option_c,
+                q.option_d, q.correct_ans, COALESCE(eq.marks, q.marks) AS max_marks, q.difficulty
+         FROM answers ans
+         JOIN questions q ON ans.question_id = q.id
+         LEFT JOIN exam_questions eq ON eq.exam_id=? AND eq.question_id=q.id
+         WHERE ans.attempt_id = ?
+         ORDER BY ans.id`,
+        [attempt.exam_id, attempt_id]
+      );
+    }
 
     // Class rank list for context
     const [ranklist] = await db.query(

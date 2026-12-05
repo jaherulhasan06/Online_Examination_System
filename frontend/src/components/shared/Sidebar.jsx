@@ -15,6 +15,7 @@ const NAV_CONFIG = {
     { to: '/admin/institutions',  label: 'Institutions',  Icon: School },
     { to: '/admin/teachers',      label: 'Teachers',      Icon: Users },
     { to: '/admin/students',      label: 'Students',      Icon: GraduationCap },
+    { to: '/admin/exams',         label: 'Exams',         Icon: ClipboardList },
   ],
   teacher: [
     { to: '/teacher/dashboard',   label: 'Dashboard',     Icon: LayoutDashboard },

@@ -12,6 +12,7 @@ import AdminDashboard   from './pages/admin/Dashboard';
 import AdminInstitutions from './pages/admin/Institutions';
 import AdminTeachers    from './pages/admin/Teachers';
 import AdminStudents    from './pages/admin/Students';
+import AdminExams       from './pages/admin/Exams';
 
 // Teacher
 import TeacherDashboard from './pages/teacher/Dashboard';
@@ -53,6 +54,7 @@ function AppRoutes() {
       <Route path="/admin/institutions" element={<Protected role="admin"><AdminInstitutions /></Protected>} />
       <Route path="/admin/teachers"     element={<Protected role="admin"><AdminTeachers /></Protected>} />
       <Route path="/admin/students"     element={<Protected role="admin"><AdminStudents /></Protected>} />
+      <Route path="/admin/exams"        element={<Protected role="admin"><AdminExams /></Protected>} />
       <Route path="/admin/institutions/:id" element={<Protected role="admin"><InstitutionView /></Protected>} />
 
       {/* Teacher */}

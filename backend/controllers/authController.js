@@ -55,7 +55,7 @@ exports.studentLogin = async (req, res) => {
     if (!(await bcrypt.compare(password, student.password_hash)))
       return res.status(401).json({ error: 'Invalid credentials' });
     const token = sign({ id: student.id, role: 'student', name: student.name, email: student.email, class_id: student.class_id, institution_id: student.institution_id, teacher_id: student.created_by_teacher_id });
-    res.json({ token, user: { id: student.id, name: student.name, email: student.email, role: 'student', class_id: student.class_id, class_name: student.class_name, institution_name: student.institution_name, teacher_name: student.teacher_name, roll_number: student.roll_number } });
+    res.json({ token, user: { id: student.id, name: student.name, email: student.email, role: 'student', institution_id: student.institution_id, class_id: student.class_id, class_name: student.class_name, institution_name: student.institution_name, teacher_name: student.teacher_name, roll_number: student.roll_number } });
   } catch (err) { res.status(500).json({ error: err.message }); }
 };
 

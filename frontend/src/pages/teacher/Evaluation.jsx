@@ -26,7 +26,7 @@ function AttemptView({ attempt, onBack, onSaved }) {
     try {
       await API.put(`/teacher/answers/${answerId}/grade`, { marks_awarded: g.marks, teacher_comment: g.comment });
       toast.success('Grade saved');
-    } catch { toast.error('Failed to save'); }
+    } catch (err) { toast.error(err.response?.data?.error || 'Failed to save'); }
   };
 
   const publish = async () => {

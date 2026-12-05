@@ -38,7 +38,7 @@ export default function ExamWizard() {
 
   const [form, setForm] = useState({
     title: '', description: '', class_id: '', subject_id: '',
-    duration_mins: 60, total_marks: 100, passing_marks: 40,
+    duration_mins: 60, passing_marks: 40,
     scheduled_at: '', shuffle_q: true, shuffle_opts: true, allow_review: false
   });
 
@@ -183,7 +183,7 @@ export default function ExamWizard() {
               </div>
               <div className="form-group">
                 <label className="form-label">Total Marks</label>
-                <input className="form-control" type="number" value={form.total_marks} onChange={set('total_marks')} min={1} />
+                <input className="form-control" type="text" value="Auto — sum of selected questions" readOnly disabled />
               </div>
               <div className="form-group">
                 <label className="form-label">Passing Marks</label>
@@ -312,7 +312,7 @@ export default function ExamWizard() {
                 ['Class',       classes.find(c => c.id === parseInt(form.class_id))?.name || '—'],
                 ['Subject',     subjects.find(s => s.id === parseInt(form.subject_id))?.name || '—'],
                 ['Duration',    `${form.duration_mins} minutes`],
-                ['Total Marks', form.total_marks],
+                ['Total Marks', questions.filter(q => selectedQs.includes(q.id)).reduce((t, q) => t + parseFloat(q.marks || 0), 0)],
                 ['Pass Marks',  form.passing_marks],
                 ['Questions',   selectedQs.length],
                 ['Exam Code',

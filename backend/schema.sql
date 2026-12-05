@@ -26,7 +26,7 @@ CREATE TABLE institutions (
   name       VARCHAR(191) NOT NULL,
   code       VARCHAR(20)  NOT NULL UNIQUE,
   address    TEXT,
-  logo_url   VARCHAR(512),
+  logo_url   MEDIUMTEXT    NULL DEFAULT NULL,   -- logos are stored as base64 data URIs
   created_at TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (admin_id) REFERENCES admins(id) ON DELETE CASCADE,
   INDEX idx_admin (admin_id)
@@ -97,7 +97,7 @@ CREATE TABLE students (
   avatar_url             MEDIUMTEXT   NULL DEFAULT NULL,
   created_at             TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (institution_id)        REFERENCES institutions(id) ON DELETE CASCADE,
-  FOREIGN KEY (class_id)              REFERENCES classes(id)      ON DELETE CASCADE,
+  FOREIGN KEY (class_id)              REFERENCES classes(id)      ON DELETE SET NULL,
   FOREIGN KEY (created_by_teacher_id) REFERENCES teachers(id)     ON DELETE SET NULL,
   INDEX idx_class           (class_id),
   INDEX idx_institution     (institution_id),
@@ -224,11 +224,4 @@ CREATE TABLE answers (
   INDEX idx_student (student_id)
 ) ENGINE=InnoDB;
 
--- ──────────────────────────────────────────────────────────
--- SAMPLE SEED DATA
--- ──────────────────────────────────────────────────────────
-INSERT INTO admins (name, email, password_hash) VALUES
-('Super Admin', 'admin@examflow.com', '$2b$10$YourHashedPasswordHere');
-
-INSERT INTO institutions (admin_id, name, code, address) VALUES
-(1, 'Demo University', 'DEMOUNIV', '123 Campus Road, Mumbai');
+-- Sample data (admin, teacher, student, demo exam) is created by:  npm run seed
